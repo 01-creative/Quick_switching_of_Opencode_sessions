@@ -12,12 +12,18 @@ import (
 
 func main() {
 	var (
-		resume   bool
-		helpFlag bool
-		version  bool
+		resume        bool
+		preferCurrent bool
+		scanMode      bool
+		quickLast     bool
+		helpFlag      bool
+		version       bool
 	)
 
 	flag.BoolVar(&resume, "r", false, "show session picker and resume a session")
+	flag.BoolVar(&preferCurrent, "f", false, "prioritize sessions in the current directory")
+	flag.BoolVar(&scanMode, "s", false, "scan mode: only show sessions with missing directories, fix in-place")
+	flag.BoolVar(&quickLast, "c", false, "directly resume the most recent session")
 	flag.BoolVar(&helpFlag, "h", false, "show help")
 	flag.BoolVar(&helpFlag, "help", false, "show help")
 	flag.BoolVar(&version, "v", false, "show version")
@@ -29,10 +35,14 @@ func main() {
 		printHelp()
 		os.Exit(0)
 	case version:
-		fmt.Println("openc v0.1.0")
+		fmt.Println("openc v0.2.0")
 		os.Exit(0)
+	case quickLast:
+		cwd, _ := os.Getwd()
+		quickResume(cwd)
 	case resume:
-		runPicker()
+		cwd, _ := os.Getwd()
+		runPicker(cwd, preferCurrent, scanMode)
 	default:
 		printHelp()
 	}
@@ -42,18 +52,54 @@ func printHelp() {
 	fmt.Print(`openc — opencode session switcher
 
 Usage:
-  openc -r          show session picker and resume a session
-  openc -h          show this help
-  openc -v          show version
-
-The -r flag launches an interactive TUI that lists all opencode sessions
-(from newest to oldest).  Type to filter by title, arrow keys to navigate,
-enter to select, esc to exit.
+  openc -r             show session picker and resume a session
+  openc -r -f          prioritize sessions in the current directory
+  openc -r -s          scan mode: only missing-directory sessions, fix in-place
+  openc -c             directly resume the most recent session
+  openc -h             show this help
+  openc -v             show version
 `)
 }
 
-func runPicker() {
-	m := newModel()
+// quickResume finds the most recent session with an existing directory and
+// launches it directly — no TUI, no picker.
+func quickResume(cwd string) {
+	// Load sessions (try SQLite first).
+	sessions, err := loadSessionsSync(cwd, false)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "✗ %v\n", err)
+		waitForExit()
+	}
+
+	// Pick the most recent session whose directory exists.
+	for _, s := range sessions {
+		s.DirExists() // force check
+		if s.dirExists {
+			launchSession(s.ID)
+			return
+		}
+	}
+
+	fmt.Fprintln(os.Stderr, "✗ No sessions with existing directories found")
+	waitForExit()
+}
+
+// loadSessionsSync is a synchronous wrapper that returns sessions directly.
+func loadSessionsSync(currentDir string, preferCurrent bool) ([]Session, error) {
+	dbPath, err := findOpendb()
+	if err != nil {
+		return nil, err
+	}
+	sessions, err := querySessions(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	sortSessions(sessions, currentDir, preferCurrent)
+	return sessions, nil
+}
+
+func runPicker(cwd string, preferCurrent, scanMode bool) {
+	m := newModel(cwd, preferCurrent, scanMode)
 	p := tea.NewProgram(m, tea.WithAltScreen())
 
 	final, err := p.Run()
@@ -62,32 +108,25 @@ func runPicker() {
 		waitForExit()
 	}
 
-	// Bubble Tea has fully restored the terminal by this point.
-	// No mouse escape codes, no alt screen — clean terminal.
-
 	if result, ok := final.(model); ok {
 		if id := result.SelectedID(); id != "" {
 			launchSession(id)
 			return
 		}
-		// User pressed Esc / Ctrl+C — model.quitting is true, selectedID empty.
 	}
 
 	killServe()
 }
 
-// launchSession starts opencode with the given session ID.
-// Called *after* Bubble Tea has fully shut down, so the terminal is clean.
 func launchSession(id string) {
 	fmt.Print("  Launching session...")
-	fmt.Print("\033[?25l") // hide cursor while waiting
+	fmt.Print("\033[?25l")
 
 	serveMu.Lock()
 	port := servePort
 	serveMu.Unlock()
 
 	if port != "" {
-		// Fast path: attach to running serve.
 		cmd := exec.Command("opencode", "attach",
 			"-s", id,
 			fmt.Sprintf("http://localhost:%s", port),
@@ -100,7 +139,6 @@ func launchSession(id string) {
 		return
 	}
 
-	// Slow path: launch opencode directly.
 	killServe()
 
 	bin, err := exec.LookPath("opencode")

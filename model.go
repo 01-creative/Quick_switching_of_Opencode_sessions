@@ -22,6 +22,11 @@ var (
 	styleFilter       = lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
 	styleError        = lipgloss.NewStyle().Foreground(lipgloss.Color("196"))
 	styleDim          = lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
+	styleSuccess      = lipgloss.NewStyle().Foreground(lipgloss.Color("76"))
+
+	styleDialogBox      = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).Padding(1, 2)
+	styleDialogActive   = lipgloss.NewStyle().Foreground(lipgloss.Color("255")).Bold(true)
+	styleDialogInactive = lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
 )
 
 // ─── message types ───────────────────────────────────────────────────────────
@@ -30,6 +35,11 @@ type sessionsLoadedMsg []Session
 type errMsg struct{ error }
 type serveReadyMsg struct{ port string }
 type serveFailedMsg struct{ error }
+type fixDoneMsg struct{}
+type toastMsg struct{ text string }
+
+// scan mode: after fixing one session, reload the whole list.
+type reloadMsg struct{}
 
 // ─── shared serve state ──────────────────────────────────────────────────────
 
@@ -56,23 +66,33 @@ type model struct {
 	quitting      bool
 	serveReady    bool
 
-	// selectedID is set when the user presses Enter on a session.
-	// The TUI exits cleanly and main.go launches opencode with the ID.
-	selectedID string
+	selectedID    string
+	showFixDialog bool
+	fixChoice      bool   // true = Fix & Enter, false = Skip
+	pendingID     string
+	pendingDir    string
+	toast         string // transient status message
+
+	currentDir    string
+	preferCurrent bool
+	scanMode      bool // -s: only show missing-directory sessions, fix in-place
 }
 
-func newModel() model {
-	return model{}
+func newModel(currentDir string, preferCurrent, scanMode bool) model {
+	return model{
+		currentDir:    currentDir,
+		preferCurrent: preferCurrent,
+		scanMode:      scanMode,
+	}
 }
 
-// SelectedID returns the session ID the user picked, or "" if they quit.
 func (m model) SelectedID() string { return m.selectedID }
 
 // ─── Init ────────────────────────────────────────────────────────────────────
 
 func (m model) Init() tea.Cmd {
 	return tea.Batch(
-		loadSessions,
+		loadSessions(m.currentDir, m.preferCurrent),
 		startServe(14099),
 	)
 }
@@ -80,6 +100,21 @@ func (m model) Init() tea.Cmd {
 // ─── Update ──────────────────────────────────────────────────────────────────
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	// --- toast timer ---------------------------------------------------------
+	if m.toast != "" {
+		// Clear toast on any key.
+		if _, ok := msg.(tea.KeyMsg); ok {
+			m.toast = ""
+			return m, nil
+		}
+		return m, nil
+	}
+
+	// --- fix dialog mode -----------------------------------------------------
+	if m.showFixDialog {
+		return m.updateFixDialog(msg)
+	}
+
 	// --- error state ---------------------------------------------------------
 	if m.err != nil && m.loaded {
 		if _, ok := msg.(tea.KeyMsg); ok {
@@ -97,14 +132,30 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case sessionsLoadedMsg:
 		m.all = msg
-		m.filtered = msg
+		m.filter()
 		m.loaded = true
 		return m, nil
+
+	case reloadMsg:
+		// Reload sessions from DB (after fixing one in scan mode).
+		return m, loadSessions(m.currentDir, m.preferCurrent)
 
 	case errMsg:
 		m.err = msg.error
 		m.loaded = true
 		return m, nil
+
+	case fixDoneMsg:
+		// In scan mode: reload list so fixed session disappears.
+		if m.scanMode {
+			m.toast = "  ✓ Fixed — directory updated to " + shortenDir(m.currentDir)
+			return m, loadSessions(m.currentDir, m.preferCurrent)
+		}
+		// Non-scan mode: quit so main.go launches.
+		m.showFixDialog = false
+		m.selectedID = m.pendingID
+		m.quitting = true
+		return m, tea.Quit
 
 	case serveReadyMsg:
 		serveMu.Lock()
@@ -151,7 +202,21 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		case tea.KeyEnter:
 			if len(m.filtered) > 0 {
-				m.selectedID = m.filtered[m.cursor].ID
+				s := &m.filtered[m.cursor]
+
+				if m.scanMode {
+					// Scan mode: fix directly, stay in picker.
+					return m, fixSessionOnly(s.ID, m.currentDir)
+				}
+
+				if !s.DirExists() {
+					m.showFixDialog = true
+					m.fixChoice = true
+					m.pendingID = s.ID
+					m.pendingDir = s.Directory
+					return m, nil
+				}
+				m.selectedID = s.ID
 				m.quitting = true
 				return m, tea.Quit
 			}
@@ -171,9 +236,86 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// ─── fix dialog ─────────────────────────────────────────────────────────────
+
+func (m model) updateFixDialog(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case fixDoneMsg:
+		m.showFixDialog = false
+		m.selectedID = m.pendingID
+		m.quitting = true
+		return m, tea.Quit
+
+	case errMsg:
+		m.err = msg.error
+		m.showFixDialog = false
+		return m, nil
+
+	case tea.KeyMsg:
+		switch msg.Type {
+		case tea.KeyEnter:
+			if m.fixChoice {
+				return m, fixAndQuit(m.pendingID, m.currentDir)
+			}
+			m.showFixDialog = false
+			m.selectedID = m.pendingID
+			m.quitting = true
+			return m, tea.Quit
+
+		case tea.KeyLeft, tea.KeyRight:
+			m.fixChoice = !m.fixChoice
+
+		case tea.KeyEsc:
+			m.showFixDialog = false
+			return m, nil
+
+		case tea.KeyCtrlC:
+			m.showFixDialog = false
+			m.quitting = true
+			killServe()
+			return m, tea.Quit
+		}
+	}
+	return m, nil
+}
+
+// fixAndQuit fixes the directory and quits (non-scan mode).
+func fixAndQuit(id, newDir string) tea.Cmd {
+	return func() tea.Msg {
+		s := Session{ID: id}
+		if err := s.FixDirectory(newDir); err != nil {
+			return errMsg{fmt.Errorf("fix failed: %w", err)}
+		}
+		return fixDoneMsg{}
+	}
+}
+
+// fixSessionOnly fixes the directory without quitting (scan mode).
+func fixSessionOnly(id, newDir string) tea.Cmd {
+	return func() tea.Msg {
+		s := Session{ID: id}
+		if err := s.FixDirectory(newDir); err != nil {
+			return errMsg{fmt.Errorf("fix failed: %w", err)}
+		}
+		return fixDoneMsg{}
+	}
+}
+
 // ─── helpers ────────────────────────────────────────────────────────────────
 
 func (m *model) filter() {
+	if m.scanMode {
+		// Only missing-directory sessions.
+		var missing []Session
+		for _, s := range m.all {
+			if !s.DirExists() {
+				missing = append(missing, s)
+			}
+		}
+		m.all = missing
+	}
+
+	// Search matches title OR directory path.
 	m.filtered = filterSessions(m.all, m.query)
 	m.cursor = 0
 	m.viewportStart = 0
@@ -240,6 +382,10 @@ func (m model) View() string {
 		return ""
 	}
 
+	if m.showFixDialog {
+		return m.renderFixDialog()
+	}
+
 	if m.err != nil {
 		return lipgloss.JoinVertical(lipgloss.Left,
 			styleError.Render("  ✗ Error"),
@@ -254,36 +400,104 @@ func (m model) View() string {
 		return "\n  Loading sessions..."
 	}
 
-	filterBar := renderFilter(m.query)
+	filterBar := renderFilter(m.query, m.scanMode)
 	listStr := m.renderList()
-	statusBar := renderStatus(m.cursor, len(m.filtered), m.serveReady)
+	statusBar := renderStatus(m.cursor, len(m.filtered), m.serveReady, m.scanMode)
+	toastLine := ""
+	if m.toast != "" {
+		toastLine = styleSuccess.Render(m.toast)
+	}
 
-	return lipgloss.JoinVertical(lipgloss.Left, filterBar, "", listStr, statusBar)
+	return lipgloss.JoinVertical(lipgloss.Left, filterBar, "", listStr, toastLine, statusBar)
 }
 
-// ─── rendering ──────────────────────────────────────────────────────────────
+// ─── fix dialog rendering ───────────────────────────────────────────────────
 
-func renderFilter(query string) string {
+func (m model) renderFixDialog() string {
+	lines := []string{
+		styleError.Render("  Directory not found:"),
+		"  " + styleDim.Render(m.pendingDir),
+		"",
+	}
+
+	if m.fixChoice {
+		lines = append(lines, "  "+styleDialogActive.Render("[ Fix & Enter ]")+"    "+styleDialogInactive.Render("Skip →"))
+	} else {
+		lines = append(lines, "  "+styleDialogInactive.Render("Fix & Enter")+"    "+styleDialogActive.Render("[ → Skip ]"))
+	}
+
+	lines = append(lines, "", styleDim.Render("  ← → toggle  ·  enter confirm  ·  esc back"))
+
+	content := strings.Join(lines, "\n")
+	box := styleDialogBox.Render(content)
+
+	boxWidth := lipgloss.Width(box)
+	boxHeight := lipgloss.Height(box)
+	leftPad := (m.width - boxWidth) / 2
+	if leftPad < 0 {
+		leftPad = 0
+	}
+	topPad := (m.height - boxHeight) / 2
+	if topPad < 0 {
+		topPad = 0
+	}
+
+	var out strings.Builder
+	for i := 0; i < topPad; i++ {
+		out.WriteString("\n")
+	}
+	for _, line := range strings.Split(box, "\n") {
+		out.WriteString(strings.Repeat(" ", leftPad))
+		out.WriteString(line)
+		out.WriteString("\n")
+	}
+
+	return out.String()
+}
+
+// ─── session list rendering ─────────────────────────────────────────────────
+
+func renderFilter(query string, scanMode bool) string {
+	hint := "type to filter..."
+	if scanMode {
+		hint = "filter by name or path..."
+	}
 	if query == "" {
-		return styleDim.Render("  > ") + styleDim.Render("type to filter...")
+		return styleDim.Render("  > ") + styleDim.Render(hint)
 	}
 	return styleDim.Render("  > ") + styleFilter.Render(query) + styleDim.Render("│")
 }
 
-func renderStatus(cursor, total int, serveReady bool) string {
+func renderStatus(cursor, total int, serveReady bool, scanMode bool) string {
 	if total == 0 {
+		if scanMode {
+			return styleDim.Render("  0 sessions — no missing directories found  ✓")
+		}
 		return styleDim.Render("  0 sessions — no matches")
 	}
-	extra := ""
-	if serveReady {
-		extra = "  ·  ⚡ server ready"
+
+	parts := []string{
+		fmt.Sprintf("  %d / %d", cursor+1, total),
 	}
-	return styleDim.Render(fmt.Sprintf("  %d / %d  ·  enter select  ·  esc exit%s",
-		cursor+1, total, extra))
+
+	if scanMode {
+		parts = append(parts, "enter fix  ·  esc exit")
+	} else {
+		parts = append(parts, "enter select  ·  esc exit")
+	}
+
+	if serveReady {
+		parts = append(parts, "⚡")
+	}
+
+	return styleDim.Render(strings.Join(parts, "  ·  "))
 }
 
 func (m model) renderList() string {
 	if len(m.filtered) == 0 {
+		if m.scanMode {
+			return styleDim.Render("\n  All directories present — nothing to fix  ✓")
+		}
 		return styleDim.Render("\n  No matching sessions — try a different filter")
 	}
 
@@ -292,7 +506,7 @@ func (m model) renderList() string {
 		avail = 24
 	}
 	itemRows := 3
-	overhead := 5
+	overhead := 6
 	visible := (avail - overhead) / itemRows
 	if visible < 1 {
 		visible = 1
@@ -324,15 +538,21 @@ func (m model) renderList() string {
 		s := m.filtered[i]
 		selected := i == m.cursor
 
-		var titleLine, timeLine string
+		meta := s.formatMeta()
+		if m.scanMode && selected {
+			// In scan mode, show full directory path for clarity.
+			meta = s.Directory
+		}
+
+		var titleLine, metaLine string
 		if selected {
 			titleLine = styleSelected.Render("❯ " + truncate(s.Title, maxTitleWidth))
-			timeLine = styleTimeSelected.Render("    " + formatCreated(s.Created))
+			metaLine = styleTimeSelected.Render("    " + meta)
 		} else {
 			titleLine = styleTitle.Render("    " + truncate(s.Title, maxTitleWidth))
-			timeLine = styleTime.Render("    " + formatCreated(s.Created))
+			metaLine = styleTime.Render("    " + meta)
 		}
-		lines = append(lines, titleLine, timeLine, "")
+		lines = append(lines, titleLine, metaLine, "")
 	}
 
 	return strings.Join(lines, "\n")

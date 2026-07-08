@@ -218,18 +218,8 @@ func querySessions(dbPath string) ([]Session, error) {
 
 func sortSessions(sessions []Session, currentDir string, preferCurrent bool) {
 	if !preferCurrent {
-		// Normal mode: only push missing-directory sessions to the bottom.
-		// Existing sessions keep their original time-based order.
-		existing := make([]Session, 0, len(sessions))
-		gone := make([]Session, 0)
-		for _, s := range sessions {
-			if s.DirExists() {
-				existing = append(existing, s)
-			} else {
-				gone = append(gone, s)
-			}
-		}
-		copy(sessions, append(existing, gone...))
+		// Normal mode: keep SQL order (newest first), no reordering.
+		// Missing-directory sessions are marked with ✗ but stay in time order.
 		return
 	}
 
@@ -250,7 +240,6 @@ func sortSessions(sessions []Session, currentDir string, preferCurrent bool) {
 		}
 	}
 	copy(sessions, append(append(current, other...), gone...))
-	// sort.SliceStable not needed — we already preserved insertion order within groups.
 }
 
 func dirsMatch(a, b string) bool {

@@ -102,12 +102,15 @@ func (m model) Init() tea.Cmd {
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	// --- toast timer ---------------------------------------------------------
 	if m.toast != "" {
-		// Clear toast on any key.
-		if _, ok := msg.(tea.KeyMsg); ok {
+		switch msg.(type) {
+		case sessionsLoadedMsg, errMsg, reloadMsg:
+			// Let data updates through so the list refreshes behind the toast.
+		case tea.KeyMsg:
 			m.toast = ""
 			return m, nil
+		default:
+			return m, nil
 		}
-		return m, nil
 	}
 
 	// --- fix dialog mode -----------------------------------------------------
@@ -402,7 +405,7 @@ func (m model) View() string {
 
 	filterBar := renderFilter(m.query, m.scanMode)
 	listStr := m.renderList()
-	statusBar := renderStatus(m.cursor, len(m.filtered), m.serveReady, m.scanMode)
+	statusBar := renderStatus(m)
 	toastLine := ""
 	if m.toast != "" {
 		toastLine = styleSuccess.Render(m.toast)
@@ -468,9 +471,10 @@ func renderFilter(query string, scanMode bool) string {
 	return styleDim.Render("  > ") + styleFilter.Render(query) + styleDim.Render("│")
 }
 
-func renderStatus(cursor, total int, serveReady bool, scanMode bool) string {
+func renderStatus(m model) string {
+	cursor, total := m.cursor, len(m.filtered)
 	if total == 0 {
-		if scanMode {
+		if m.scanMode {
 			return styleDim.Render("  0 sessions — no missing directories found  ✓")
 		}
 		return styleDim.Render("  0 sessions — no matches")
@@ -480,13 +484,14 @@ func renderStatus(cursor, total int, serveReady bool, scanMode bool) string {
 		fmt.Sprintf("  %d / %d", cursor+1, total),
 	}
 
-	if scanMode {
-		parts = append(parts, "enter fix  ·  esc exit")
-	} else {
-		parts = append(parts, "enter select  ·  esc exit")
+	// Show mode indicator so user can verify -f is active.
+	if m.scanMode {
+		parts = append(parts, "scan")
+	} else if m.preferCurrent {
+		parts = append(parts, "cwd first")
 	}
 
-	if serveReady {
+	if m.serveReady {
 		parts = append(parts, "⚡")
 	}
 

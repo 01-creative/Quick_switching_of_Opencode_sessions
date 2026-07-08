@@ -35,7 +35,7 @@ func main() {
 		printHelp()
 		os.Exit(0)
 	case version:
-		fmt.Println("openc v0.2.0")
+		fmt.Println("openc v0.2.1")
 		os.Exit(0)
 	case quickLast:
 		cwd, _ := os.Getwd()

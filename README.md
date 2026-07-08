@@ -5,9 +5,13 @@ A fast, keyboard-driven session switcher for [OpenCode](https://opencode.ai), in
 ## Features
 
 - **Instant startup** — reads OpenCode's SQLite database directly (~2ms), no Node.js spin-up
-- **Type to filter** — fuzzy search by session title
+- **Type to filter** — fuzzy search by title and directory path
 - **Relative timestamps** — "3 hours ago" / "2 days ago" / "2025-12-01 14:30"
-- **⚡ Server pre-warming** — optionally launches `opencode serve` in background while you browse, then attaches via `opencode attach` for faster resume
+- **Session size** — shows total token usage per session
+- **Missing directory fix** — detects renamed/moved project directories, one-key fix to current path
+- **Scan mode** (`openc -r -s`) — batch-fix all sessions with missing directories
+- **Quick resume** (`openc -c`) — one key to continue the most recent session
+- **⚡ Server pre-warming** — launches `opencode serve` in background while you browse
 - **Clean terminal handoff** — exits its own TUI before handing control to opencode (no garbage escape codes)
 - **Single binary** — zero dependencies at runtime
 
@@ -36,9 +40,12 @@ Requirements: Go ≥ 1.24
 ## Usage
 
 ```
-openc -r          Show session picker and resume a session
-openc -h          Show help
-openc -v          Show version
+openc -r             Show session picker and resume a session
+openc -r -f          Prioritize sessions in the current directory
+openc -r -s          Scan mode: only missing-directory sessions, fix in-place
+openc -c             Directly resume the most recent session
+openc -h             Show help
+openc -v             Show version
 ```
 
 ### Inside the picker
@@ -46,10 +53,24 @@ openc -v          Show version
 | Key | Action |
 |-----|--------|
 | `↑` / `↓` or `j` / `k` | Move cursor |
-| Type anything | Filter sessions by title |
-| `Enter` | Resume selected session |
+| Type anything | Filter by title or directory path |
+| `Enter` | Resume selected session (or fix dialog if directory missing) |
 | `Esc` | Clear filter, or exit (if filter empty) |
 | `Ctrl+C` | Exit |
+
+### Fix dialog
+
+When selecting a session whose project directory no longer exists:
+
+| Key | Action |
+|-----|--------|
+| `Enter` | Fix & Enter — update directory to current path, then launch |
+| `←` / `→` | Toggle between Fix & Enter / Skip |
+| `Esc` | Cancel, go back to list |
+
+### Scan mode (`-s`)
+
+Only shows sessions with missing directories. Press Enter to fix one — it stays in the picker so you can fix the next one. Search matches both session name and directory path.
 
 ## How it works
 
